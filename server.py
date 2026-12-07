@@ -1,4 +1,5 @@
 import os,json,time,secrets,re,threading,math
+import korean_model
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from collections import defaultdict
@@ -9,17 +10,21 @@ for line in (BASE/'words.txt').read_text(encoding='utf-8').splitlines():
     if not line or line.startswith('#'): continue
     top,sub,ws=line.split('|'); idx=len(GROUPS); GROUPS.append(set(ws.split()))
     for w in ws.split(): WORDS[w].add(idx); TOPICS[w].add(top)
-def score(a,b):
+def score(a,b,engine='classroom'):
     if a==b:return 100.0
+    if engine=='semantic':return korean_model.MODEL.score(a,b)
     if b not in WORDS:return None
     ga,gb=WORDS[a],WORDS[b]; same=ga&gb
     if same:return round(min(92,73+12*len(same)/math.sqrt(len(ga)*len(gb))),1)
     bridge=max((len(GROUPS[i]&GROUPS[j])/math.sqrt(len(GROUPS[i])*len(GROUPS[j])) for i in ga for j in gb),default=0)
     return round(40+30*bridge if TOPICS[a]&TOPICS[b] else 8+55*bridge,1)
-def word(w):
+def current_engine():return 'semantic' if korean_model.MODEL is not None else 'classroom'
+def word(w,engine='classroom'):
     w=str(w).strip().lower()
     if not re.fullmatch(r'[가-힣A-Za-z]{1,30}',w):raise ValueError('띄어쓰기 없는 단어를 입력해 주세요.')
-    if w not in WORDS:raise ValueError('단어장에 없는 단어예요. 다른 단어를 입력해 보세요.')
+    if engine=='semantic':
+        if korean_model.MODEL.vector(w) is None:raise ValueError('모델이 분석할 수 없는 단어예요. 다른 단어를 입력해 주세요.')
+    elif w not in WORDS:raise ValueError('현재 교실 단어장 모드입니다. 의미 모델이 준비되면 새 방을 만들어 주세요.')
     return w
 def reset(r,a,h):
     r.update(answer=a,hint=h[:200],shown='',status='lobby',started=None,ended=None,round=r.get('round',0)+1,winners=[])
@@ -28,7 +33,7 @@ def state(r,t):
     teacher=t==r['teacher']; p=r['players'].get(t)
     if not teacher and p is None:raise ValueError('입장 정보가 만료되었습니다. 다시 입장해 주세요.')
     s={k:r[k] for k in ('code','status','round','shown','started','ended')}
-    s.update(engine='classroom',count=len(r['players']),solved=len(r['winners']),now=time.time(),winners=[dict(name=r['players'][x]['name'],attempts=len(r['players'][x]['guesses']),seconds=round(r['players'][x]['solved']-r['started'],1)) for x in r['winners']])
+    s.update(engine=r['engine'],count=len(r['players']),solved=len(r['winners']),now=time.time(),winners=[dict(name=r['players'][x]['name'],attempts=len(r['players'][x]['guesses']),seconds=round(r['players'][x]['solved']-r['started'],1)) for x in r['winners']])
     if teacher or r['status']=='ended' or (p and p['solved']):s['answer']=r['answer']
     if teacher:
         s['hint']=r['hint']; s['players']=[dict(name=v['name'],id=x,attempts=len(v['guesses']),best=max((g['score'] for g in v['guesses']),default=None),solved=v['solved'] is not None,rank=r['winners'].index(x)+1 if x in r['winners'] else None,online=time.time()-v['last']<20) for x,v in r['players'].items()]
@@ -38,14 +43,14 @@ def state(r,t):
 def action(a,d):
     t=str(d.get('token',''));code=str(d.get('code',''));now=time.time()
     if a=='create':
-        answer=word(d.get('answer',''))
+        engine=current_engine();answer=word(d.get('answer',''),engine)
         for c,r in list(ROOMS.items()):
             if now-r['updated']>MAX_AGE:del ROOMS[c]
         if len(ROOMS)>=100:raise ValueError('방이 너무 많습니다.')
         while True:
             code=''.join(secrets.choice('0123456789') for _ in range(6))
             if code not in ROOMS:break
-        t=secrets.token_urlsafe(24);r=dict(code=code,teacher=t,players={},updated=now,round=0);reset(r,answer,str(d.get('hint','')));ROOMS[code]=r
+        t=secrets.token_urlsafe(24);r=dict(code=code,teacher=t,players={},updated=now,round=0,engine=engine);reset(r,answer,str(d.get('hint','')));ROOMS[code]=r
         return dict(token=t,code=code,state=state(r,t))
     r=ROOMS.get(code)
     if not r:raise ValueError('방을 찾을 수 없어요. 방 코드를 확인해 주세요.')
@@ -63,11 +68,11 @@ def action(a,d):
     if a=='guess':
         p=r['players'].get(t)
         if not p or r['status']!='playing' or p['solved']:raise ValueError('현재 단어를 입력할 수 없습니다.')
-        w=word(d.get('word',''))
+        w=word(d.get('word',''),r['engine'])
         if any(g['word']==w for g in p['guesses']):raise ValueError('이미 입력한 단어예요.')
         if len(p['guesses'])>=1000:raise ValueError('최대 기록 수에 도달했어요.')
         if now-p.get('last_guess',0)<.25:raise ValueError('조금 천천히 입력해 주세요.')
-        p['last_guess']=now;g=dict(word=w,score=score(r['answer'],w),n=len(p['guesses'])+1);p['guesses'].append(g)
+        p['last_guess']=now;g=dict(word=w,score=score(r['answer'],w,r['engine']),n=len(p['guesses'])+1);p['guesses'].append(g)
         if w==r['answer']:p['solved']=now;r['winners'].append(t)
         return dict(state=state(r,t),guess=g)
     if t!=r['teacher']:raise ValueError('교사 권한이 필요합니다.')
@@ -77,7 +82,7 @@ def action(a,d):
         h=str(d.get('hint','')).strip()[:200]
         if not h:raise ValueError('힌트를 입력해 주세요.')
         r.update(hint=h,shown=h)
-    elif a=='next' and r['status']!='playing':reset(r,word(d.get('answer','')),str(d.get('hint','')))
+    elif a=='next' and r['status']!='playing':reset(r,word(d.get('answer',''),r['engine']),str(d.get('hint','')))
     elif a=='kick':
         x=str(d.get('id',''));r['players'].pop(x,None)
         if x in r['winners']:r['winners'].remove(x)
@@ -92,8 +97,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path in ('/','/index.html'):self.send((BASE/'index.html').read_bytes(),ctype='text/html; charset=utf-8')
-        elif path=='/api/info':self.send(dict(engine='classroom',words=sorted(WORDS),size=len(WORDS)))
-        elif path=='/health':self.send(dict(ok=True))
+        elif path=='/api/info':self.send(dict(engine=current_engine(),modelStatus=korean_model.STATUS,words=sorted(WORDS),size=len(WORDS)))
+        elif path=='/health':self.send(dict(ok=True,engine=current_engine(),modelStatus=korean_model.STATUS))
         else:self.send(dict(error='찾을 수 없습니다.'),404)
     do_HEAD=do_GET
     def do_POST(self):
@@ -107,4 +112,5 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:print(type(e).__name__,str(e),flush=True);self.send(dict(error='서버 오류가 발생했습니다.'),500)
 if __name__=='__main__':
     port=int(os.getenv('PORT','8000'));print(f'우리 반 꼬맨틀: {len(WORDS)} words, port {port}',flush=True)
+    threading.Thread(target=korean_model.load,daemon=True).start()
     ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
